@@ -1,5 +1,8 @@
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 public final class Main {
     public static void main(String[] args) {
@@ -72,15 +75,89 @@ public final class Main {
             }
         }
 
-        long completed = 0;
-        for (Printer printer : printerTasks) {
-            completed += printer.completions().size();
+        verifyResults(configuration, queue.snapshot(), printerTasks);
+    }
+
+    private static void verifyResults(Configuration configuration, BoundedPrintQueue.Audit audit,
+            List<Printer> printerTasks) {
+        if (audit.finalSize != 0 || audit.peakSize > configuration.capacity) {
+            throw new IllegalStateException("Queue capacity or final size check failed");
         }
+        // The removal history must contain the same job instances in insertion order.
+        if (!audit.insertions.equals(audit.removals)) {
+            throw new IllegalStateException("Insertion and removal histories differ");
+        }
+
         long expected = (long) configuration.clients * configuration.jobsPerClient;
-        if (completed != expected) {
-            throw new IllegalStateException("Expected " + expected + " completions, got " + completed);
+        Set<String> expectedIds = new HashSet<>();
+        for (int client = 0; client < configuration.clients; client++) {
+            for (int job = 0; job < configuration.jobsPerClient; job++) {
+                expectedIds.add(PrintJob.ordinary(client + 1, job + 1).getId());
+            }
         }
-        System.out.printf("Completed %d of %d ordinary jobs.%n", completed, expected);
+        if (expectedIds.size() != expected) {
+            throw new IllegalStateException("Expected job IDs are not unique");
+        }
+
+        Set<String> pendingInsertions = new HashSet<>(expectedIds);
+        int stops = 0;
+        for (PrintJob job : audit.insertions) {
+            if (job.isStop()) {
+                stops++;
+            } else {
+                if (stops > 0) {
+                    throw new IllegalStateException("Ordinary job inserted after a stop job: " + job.getId());
+                }
+                if (!pendingInsertions.remove(job.getId())) {
+                    throw new IllegalStateException("Duplicate or unexpected insertion: " + job.getId());
+                }
+            }
+        }
+        if (stops != configuration.printers) {
+            throw new IllegalStateException("Expected " + configuration.printers + " stop jobs, got " + stops);
+        }
+        if (!pendingInsertions.isEmpty()) {
+            throw new IllegalStateException("Missing insertions: " + pendingInsertions.size());
+        }
+
+        List<Printer.Completion> completions = new ArrayList<>();
+        for (Printer printer : printerTasks) {
+            for (Printer.Completion completion : printer.completions()) {
+                if (!expectedIds.remove(completion.jobId)) {
+                    throw new IllegalStateException("Duplicate or unexpected completion: " + completion.jobId);
+                }
+                completions.add(completion);
+            }
+        }
+        if (!expectedIds.isEmpty()) {
+            throw new IllegalStateException("Missing completions: " + expectedIds.size());
+        }
+
+        System.out.printf("Verified %d ordinary jobs. Inserted=%d, removed=%d, completed=%d.%n",
+                expected, audit.insertions.size() - stops, audit.removals.size() - stops, completions.size());
+        System.out.printf("FIFO verified. Peak queue size=%d/%d, final=%d, stops=%d, parallel printing=%s.%n",
+                audit.peakSize, configuration.capacity, audit.finalSize, stops, hasOverlappingPrints(completions));
+    }
+
+    private static boolean hasOverlappingPrints(List<Printer.Completion> completions) {
+        if (completions.size() < 2) {
+            return false;
+        }
+
+        long reference = completions.get(0).startedAtNanos;
+        completions.sort(Comparator.comparingLong(completion -> completion.startedAtNanos - reference));
+        long latestFinish = completions.get(0).finishedAtNanos - reference;
+        for (int index = 1; index < completions.size(); index++) {
+            Printer.Completion completion = completions.get(index);
+            long start = completion.startedAtNanos - reference;
+            long finish = completion.finishedAtNanos - reference;
+            // One printer processes jobs sequentially, so overlapping intervals imply distinct printers.
+            if (start < latestFinish && start < finish) {
+                return true;
+            }
+            latestFinish = Math.max(latestFinish, finish);
+        }
+        return false;
     }
 
     private static Thread workerThread(Runnable task, String name, Thread.UncaughtExceptionHandler handler) {
